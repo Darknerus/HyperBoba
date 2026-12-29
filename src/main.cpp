@@ -1,0 +1,263 @@
+#include "raylib.h"
+#include "raymath.h"
+#include "rlgl.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+struct Object {
+    std::string name;
+    int type = 0; // 0 cube, 1 sphere, 2 cylinder, 3 imported model
+    Vector3 pos{0,0.5f,0};
+    Vector3 rot{0,0,0};
+    Vector3 scale{1,1,1};
+    Color color{180,190,210,255};
+    Model model{};
+    bool imported = false;
+};
+struct Light {
+    Vector3 pos{3,5,2};
+    Vector3 direction{-0.4f,-1.0f,-0.3f};
+    Color color{255,245,220,255};
+    float energy=1.0f;
+    bool sun=true;
+};
+
+static Color accent{70,145,235,255};
+static Color panel{31,34,42,255};
+static Color panel2{42,46,56,255};
+static Color textC{232,235,242,255};
+static Color muted{155,163,177,255};
+static std::vector<Object> objects;
+static std::vector<Light> lights;
+static int selected=-1;
+static int themeHue=0;
+static Camera3D camera{};
+static float yaw=45, pitch=28, distanceCam=12;
+static Vector3 target{0,0,0};
+static Vector2 lastMouse{};
+static bool draggingObject=false, cameraOrbit=false, cameraPan=false;
+static Vector3 dragStart{}, objectStart{};
+static int dragAxis=-1; // 0 x, 1 y, 2 z
+static std::string status="Ready";
+static char assetPath[512]="";
+static char scenePath[512]="scene.hb";
+static bool assetInputFocused=false;
+
+static Vector3 V(float x,float y,float z){return {x,y,z};}
+static float clampf(float x,float a,float b){return std::max(a,std::min(b,x));}
+static void updateCamera(){
+    float yr=yaw*DEG2RAD, pr=pitch*DEG2RAD;
+    camera.position={target.x+distanceCam*cosf(pr)*sinf(yr), target.y+distanceCam*sinf(pr), target.z+distanceCam*cosf(pr)*cosf(yr)};
+    camera.target=target; camera.up={0,1,0}; camera.fovy=45; camera.projection=CAMERA_PERSPECTIVE;
+}
+static void addObject(int type){
+    Object o; o.type=type;
+    o.name=(type==0?"Cube":type==1?"Sphere":"Cylinder")+std::to_string(objects.size()+1);
+    o.pos={float(objects.size()%3)*1.5f, type==1?0.65f:0.5f, float(objects.size()/3)*1.5f};
+    o.color=Color{uint8_t(150+(objects.size()*31)%80),uint8_t(165+(objects.size()*19)%70),uint8_t(195+(objects.size()*13)%55),255};
+    objects.push_back(o); selected=int(objects.size())-1; status="Created "+o.name;
+}
+static void drawObject(const Object& o){
+    rlPushMatrix();
+    rlTranslatef(o.pos.x,o.pos.y,o.pos.z);
+    rlRotatef(o.rot.y,0,1,0);
+    rlRotatef(o.rot.x,1,0,0); rlRotatef(o.rot.z,0,0,1);
+    if(o.imported && o.model.meshCount>0){
+        DrawModelEx(o.model,{0,0,0},{0,1,0},0,o.scale,o.color);
+    }else if(o.type==0) DrawCubeV({0,0,0},{o.scale.x,o.scale.y,o.scale.z},o.color);
+    else if(o.type==1) DrawSphereEx({0,0,0},0.65f*o.scale.x,20,24,o.color);
+    else DrawCylinder({0,0,0},0.5f*o.scale.x,0.5f*o.scale.x,o.scale.y,20,o.color);
+    rlPopMatrix();
+}
+static BoundingBox boundsOf(const Object& o){
+    Vector3 h={0.6f*o.scale.x,0.6f*o.scale.y,0.6f*o.scale.z};
+    if(o.type==0) h={o.scale.x/2,o.scale.y/2,o.scale.z/2};
+    return {{o.pos.x-h.x,o.pos.y-h.y,o.pos.z-h.z},{o.pos.x+h.x,o.pos.y+h.y,o.pos.z+h.z}};
+}
+static void saveScene(){
+    std::ofstream f(scenePath);
+    if(!f){status="Could not save scene";return;}
+    f<<"HYPERBOBA 1\n"<<objects.size()<<"\n"<<std::fixed<<std::setprecision(4);
+    for(auto&o:objects) f<<std::quoted(o.name)<<" "<<o.type<<" "<<o.pos.x<<" "<<o.pos.y<<" "<<o.pos.z<<" "<<o.rot.x<<" "<<o.rot.y<<" "<<o.rot.z<<" "<<o.scale.x<<" "<<o.scale.y<<" "<<o.scale.z<<" "<<int(o.color.r)<<" "<<int(o.color.g)<<" "<<int(o.color.b)<<"\n";
+    f<<lights.size()<<"\n";
+    for(auto&l:lights) f<<l.sun<<" "<<l.pos.x<<" "<<l.pos.y<<" "<<l.pos.z<<" "<<l.direction.x<<" "<<l.direction.y<<" "<<l.direction.z<<" "<<l.energy<<"\n";
+    status="Saved "+std::string(scenePath);
+}
+static void loadScene(){
+    std::ifstream f(scenePath); std::string magic; int ver; size_t n;
+    if(!(f>>magic>>ver)||magic!="HYPERBOBA"){status="Invalid .hb scene";return;}
+    f>>n; std::vector<Object> fresh;
+    for(size_t i=0;i<n;i++){Object o; int r,g,b; f>>std::quoted(o.name)>>o.type>>o.pos.x>>o.pos.y>>o.pos.z>>o.rot.x>>o.rot.y>>o.rot.z>>o.scale.x>>o.scale.y>>o.scale.z>>r>>g>>b; o.color={(unsigned char)r,(unsigned char)g,(unsigned char)b,255}; fresh.push_back(o);}
+    size_t nl=0; f>>nl; std::vector<Light> fl;
+    for(size_t i=0;i<nl;i++){Light l; f>>l.sun>>l.pos.x>>l.pos.y>>l.pos.z>>l.direction.x>>l.direction.y>>l.direction.z>>l.energy; fl.push_back(l);}
+    objects=std::move(fresh); lights=std::move(fl); selected=objects.empty()?-1:0; status="Loaded scene";
+}
+static void duplicateSelected(){
+    if(selected<0||selected>=int(objects.size()))return;
+    Object c=objects[selected]; c.name += " Copy"; c.pos.x+=0.8f; c.pos.z+=0.8f;
+    if(c.imported) c.model=LoadModel(assetPath); // imported model is reloaded when duplicated
+    objects.push_back(c); selected=int(objects.size())-1; status="Duplicated object";
+}
+static void deleteSelected(){
+    if(selected<0||selected>=int(objects.size()))return;
+    if(objects[selected].imported) UnloadModel(objects[selected].model);
+    objects.erase(objects.begin()+selected); selected=objects.empty()?-1:std::min(selected,int(objects.size())-1); status="Object deleted";
+}
+static void importAsset(){
+    std::string p=assetPath;
+    if(p.empty()){status="Enter an OBJ, GLB or GLTF path first";return;}
+    Model m=LoadModel(p.c_str());
+    if(m.meshCount<=0){status="Import failed: unsupported or invalid model";return;}
+    Object o; o.name=GetFileName(p.c_str()); o.type=3; o.imported=true; o.model=m; o.pos={0,0,0}; o.scale={1,1,1};
+    objects.push_back(o); selected=int(objects.size())-1; status="Imported "+o.name;
+}
+static void button(Rectangle r,const char* label,bool active=false){
+    DrawRectangleRounded(r,0.15f,5,active?accent:panel2);
+    int tw=MeasureText(label,16); DrawText(label,int(r.x+(r.width-tw)/2),int(r.y+8),16,textC);
+}
+static bool hit(Rectangle r,Vector2 p){return CheckCollisionPointRec(p,r);}
+static void panelBox(Rectangle r,const char* title){
+    DrawRectangleRec(r,panel); DrawText(title,int(r.x+12),int(r.y+10),17,textC);
+    DrawLine(int(r.x+10),int(r.y+35),int(r.x+r.width-10),int(r.y+35),Color{65,70,82,255});
+}
+static void labelValue(int x,int y,const char* label,float v){
+    DrawText(label,x,y,14,muted); char b[64]; std::snprintf(b,sizeof(b),"%.2f",v); DrawText(b,x+95,y,14,textC);
+}
+int main(){
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE|FLAG_MSAA_4X_HINT);
+    InitWindow(1280,800,"Hyber Boba 1.0 alpha");
+    SetTargetFPS(60);
+    camera={0}; updateCamera();
+    lights.push_back(Light{});
+    addObject(0);
+    while(!WindowShouldClose()){
+        int W=GetScreenWidth(), H=GetScreenHeight();
+        Rectangle left{0,48,205,float(H-76)}, right{float(W-250),48,250,float(H-76)};
+        Rectangle view{205,48,float(W-455),float(H-76)};
+        Vector2 mp=GetMousePosition();
+        bool inView=hit(view,mp);
+        updateCamera();
+
+        if(assetInputFocused){
+            int ch=GetCharPressed();
+            while(ch>0){size_t n=std::strlen(assetPath);if(n<500){assetPath[n]=(char)ch;assetPath[n+1]=0;}ch=GetCharPressed();}
+            if(IsKeyPressed(KEY_BACKSPACE)){size_t n=std::strlen(assetPath);if(n>0)assetPath[n-1]=0;}
+            if(IsKeyPressed(KEY_ENTER))assetInputFocused=false;
+        }
+        if(IsKeyPressed(KEY_LEFT_CONTROL)&&IsKeyPressed(KEY_D)) duplicateSelected();
+        if(IsKeyPressed(KEY_DELETE)) deleteSelected();
+        if(IsKeyPressed(KEY_F)&&selected>=0){target=objects[selected].pos;distanceCam=7;}
+        if(IsKeyDown(KEY_LEFT_CONTROL)&&IsKeyPressed(KEY_S))saveScene();
+        if(IsKeyDown(KEY_LEFT_CONTROL)&&IsKeyPressed(KEY_O))loadScene();
+        if(IsKeyPressed(KEY_F12)){Image im=LoadImageFromScreen();ExportImage(im,"HyberBoba_Render.png");UnloadImage(im);status="Render saved: HyberBoba_Render.png";}
+        if(IsKeyPressed(KEY_X))dragAxis=0;
+        if(IsKeyPressed(KEY_Y))dragAxis=1;
+        if(IsKeyPressed(KEY_Z))dragAxis=2;
+        if(IsKeyReleased(KEY_X)||IsKeyReleased(KEY_Y)||IsKeyReleased(KEY_Z))dragAxis=-1;
+
+        if(inView && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)){cameraOrbit=true;lastMouse=mp;}
+        if(IsMouseButtonReleased(MOUSE_BUTTON_RIGHT))cameraOrbit=false;
+        if(cameraOrbit&&IsMouseButtonDown(MOUSE_BUTTON_RIGHT)){Vector2 d=Vector2Subtract(mp,lastMouse);yaw-=d.x*0.35f;pitch=clampf(pitch+d.y*0.3f,-80,80);lastMouse=mp;}
+        if(inView&&IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE)){cameraPan=true;lastMouse=mp;}
+        if(IsMouseButtonReleased(MOUSE_BUTTON_MIDDLE))cameraPan=false;
+        if(cameraPan&&IsMouseButtonDown(MOUSE_BUTTON_MIDDLE)){Vector2 d=Vector2Subtract(mp,lastMouse);Vector3 rightv=Vector3Normalize(Vector3CrossProduct(Vector3Subtract(camera.target,camera.position),camera.up));Vector3 upv=Vector3Normalize(Vector3CrossProduct(rightv,Vector3Subtract(camera.target,camera.position)));target=Vector3Add(target,Vector3Add(Vector3Scale(rightv,-d.x*0.012f*distanceCam),Vector3Scale(upv,d.y*0.012f*distanceCam)));lastMouse=mp;}
+        if(inView){float wheel=GetMouseWheelMove();distanceCam=clampf(distanceCam-wheel,2.5f,60);}
+        if(inView&&IsMouseButtonPressed(MOUSE_BUTTON_LEFT)){
+            Ray ray=GetMouseRay(mp,camera); int found=-1; float best=1e9f;
+            for(int i=0;i<int(objects.size());i++){RayCollision c=GetRayCollisionBox(ray,boundsOf(objects[i]));if(c.hit&&c.distance<best){best=c.distance;found=i;}}
+            selected=found;
+            if(found>=0){draggingObject=true;dragStart=GetMouseRay(mp,camera).position;objectStart=objects[found].pos;lastMouse=mp;}
+        }
+        if(IsMouseButtonReleased(MOUSE_BUTTON_LEFT))draggingObject=false;
+        if(draggingObject&&selected>=0&&IsMouseButtonDown(MOUSE_BUTTON_LEFT)&&inView){
+            Vector2 d=Vector2Subtract(mp,lastMouse);
+            Vector3 rightv=Vector3Normalize(Vector3CrossProduct(Vector3Subtract(camera.target,camera.position),camera.up));
+            Vector3 forward=Vector3Normalize(Vector3Subtract(camera.target,camera.position));
+            Vector3 move=Vector3Add(Vector3Scale(rightv,d.x*0.012f*distanceCam),Vector3Scale(Vector3CrossProduct(rightv,forward),-d.y*0.012f*distanceCam));
+            if(dragAxis==0) move={d.x*0.012f*distanceCam,0,0};
+            else if(dragAxis==1) move={0,-d.y*0.012f*distanceCam,0};
+            else if(dragAxis==2) move={0,0,-d.y*0.012f*distanceCam};
+            objects[selected].pos=Vector3Add(objects[selected].pos,move);lastMouse=mp;
+        }
+
+        BeginDrawing(); ClearBackground(Color{20,22,28,255});
+        DrawRectangle(0,0,W,48,panel);
+        DrawText("HYBER BOBA",16,13,20,textC); DrawText("1.0 ALPHA",145,17,13,accent);
+        button({260,8,74,32},"Cube"); button({340,8,74,32},"Sphere"); button({420,8,84,32},"Cylinder");
+        button({512,8,76,32},"Save"); button({594,8,76,32},"Open"); button({676,8,82,32},"Render");
+        DrawText("Ctrl+D duplicate  |  X/Y/Z axis lock  |  F frame",W-420,17,13,muted);
+
+        BeginMode3D(camera);
+        DrawPlane({0,0,0},{100,100},Color{38,42,50,255});
+        for(int i=-20;i<=20;i++){DrawLine3D({(float)i,0,-20},{(float)i,0,20},Color{57,62,72,255});DrawLine3D({-20,0,(float)i},{20,0,(float)i},Color{57,62,72,255});}
+        DrawLine3D({0,0,0},{3,0,0},RED);DrawLine3D({0,0,0},{0,3,0},GREEN);DrawLine3D({0,0,0},{0,0,3},BLUE);
+        for(int i=0;i<int(objects.size());i++){drawObject(objects[i]);if(i==selected){BoundingBox b=boundsOf(objects[i]);DrawBoundingBox(b,accent);}}
+        for(auto& l:lights){if(l.sun){Vector3 d=Vector3Normalize(l.direction);DrawSphere(Vector3Scale(d,-3),0.14f,l.color);DrawLine3D(Vector3Scale(d,-3),{0,0,0},l.color);}else DrawSphere(l.pos,0.18f,l.color);}
+        EndMode3D();
+
+        panelBox(left,"Scene");
+        DrawText("OBJECTS",left.x+12,left.y+46,11,muted);
+        for(int i=0;i<int(objects.size())&&i<24;i++){Rectangle r{left.x+8,left.y+66+i*29,left.width-16,25};bool a=i==selected;if(a)DrawRectangleRec(r,Color{55,75,105,255});DrawText(objects[i].name.c_str(),int(r.x+8),int(r.y+5),14,a?textC:muted);}
+        button({left.x+10.0f,(float)H-76.0f,88.0f,28.0f},"Delete"); button({left.x+108.0f,(float)H-76.0f,86.0f,28.0f},"Duplicate");
+
+        panelBox(right,"Properties");
+        if(selected>=0){
+            Object&o=objects[selected]; DrawText(o.name.c_str(),int(right.x+14),int(right.y+48),16,accent);
+            labelValue(int(right.x+14),int(right.y+82),"Position X",o.pos.x);
+            labelValue(int(right.x+14),int(right.y+104),"Position Y",o.pos.y);
+            labelValue(int(right.x+14),int(right.y+126),"Position Z",o.pos.z);
+            labelValue(int(right.x+14),int(right.y+160),"Scale X",o.scale.x);
+            labelValue(int(right.x+14),int(right.y+182),"Scale Y",o.scale.y);
+            labelValue(int(right.x+14),int(right.y+204),"Scale Z",o.scale.z);
+        }else DrawText("No selection",int(right.x+14),int(right.y+50),14,muted);
+        DrawLine(int(right.x+12),right.y+235,int(right.x+right.width-12),right.y+235,Color{65,70,82,255});
+        DrawText("CAMERA",int(right.x+14),int(right.y+250),16,textC);
+        labelValue(int(right.x+14),int(right.y+280),"Distance",distanceCam);
+        labelValue(int(right.x+14),int(right.y+302),"Azimuth",yaw);
+        labelValue(int(right.x+14),int(right.y+324),"Elevation",pitch);
+        DrawText("LIGHTING",int(right.x+14),int(right.y+365),16,textC);
+        DrawText("Sun direction is separate from position.",int(right.x+14),int(right.y+390),11,muted);
+        DrawText("Direction",int(right.x+14),int(right.y+412),13,muted);
+        if(!lights.empty()){char b[100];std::snprintf(b,sizeof(b),"%.1f  %.1f  %.1f",lights[0].direction.x,lights[0].direction.y,lights[0].direction.z);DrawText(b,int(right.x+14),int(right.y+432),14,textC);}
+        DrawText("THEME",int(right.x+14),int(right.y+470),16,textC);
+        button({right.x+14,right.y+495,65,28},"Blue",themeHue==0);button({right.x+85,right.y+495,65,28},"Green",themeHue==1);button({right.x+156,right.y+495,65,28},"Pink",themeHue==2);
+        DrawText("ASSET LIBRARY",int(right.x+14),int(right.y+540),16,textC);
+        DrawText("OBJ / GLTF / GLB path:",int(right.x+14),int(right.y+565),12,muted);
+        DrawRectangleLines(int(right.x+14),int(right.y+586),right.width-28,28,muted);
+        DrawText(assetPath,int(right.x+20),int(right.y+593),12,textC);
+        button({right.x+14,right.y+620,105,28},"Import model");
+        DrawText("Catalog browser planned for next alpha",int(right.x+14),int(right.y+655),10,muted);
+
+        DrawRectangle(0,H-28,W,28,panel);DrawText(status.c_str(),12,H-21,12,muted);
+        DrawText("What's New: C++20 core • viewport • selection • transforms • duplicate • scene I/O",260,H-21,11,muted);
+
+        // UI hit targets
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&mp.y<44){
+            if(mp.x>=260&&mp.x<334)addObject(0);
+            else if(mp.x<414&&mp.x>=340)addObject(1);
+            else if(mp.x<504&&mp.x>=420)addObject(2);
+            else if(mp.x>=512&&mp.x<590)saveScene();
+            else if(mp.x>=594&&mp.x<670)loadScene();
+            else if(mp.x>=676&&mp.x<758){Image im=LoadImageFromScreen();ExportImage(im,"HyberBoba_Render.png");UnloadImage(im);status="Render saved";}
+        }
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({left.x+10.0f,(float)H-76.0f,88.0f,28.0f},mp))deleteSelected();
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({left.x+108.0f,(float)H-76.0f,86.0f,28.0f},mp))duplicateSelected();
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+14,right.y+495,65,28},mp)){themeHue=0;accent={70,145,235,255};}
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+85,right.y+495,65,28},mp)){themeHue=1;accent={75,190,125,255};}
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+156,right.y+495,65,28},mp)){themeHue=2;accent={215,105,170,255};}
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+14,right.y+620,105,28},mp))importAsset();
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+14,right.y+586,right.width-28,28},mp))assetInputFocused=true;
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&!hit({right.x+14,right.y+586,right.width-28,28},mp))assetInputFocused=false;
+        if(assetInputFocused)DrawRectangleLines(int(right.x+12),int(right.y+584),right.width-24,32,accent);
+        EndDrawing();
+    }
+    for(auto&o:objects)if(o.imported)UnloadModel(o.model);
+    CloseWindow(); return 0;
+}
