@@ -62,6 +62,11 @@ static bool showLightControls=true;
 static float moveSensitivity=0.0008f;
 static RenderTexture2D renderTarget{};
 static bool renderTargetReady=false;
+static bool coordEdit=false, colorPickerOpen=false;
+static int coordAxis=0;
+static char coordBuffer[64]="0";
+static float pickedHue=210.0f, pickedSat=0.8f, pickedValue=0.9f;
+static bool textFieldActive=false;
 
 static const char* tr(const char* en,const char* ru){ return russian ? ru : en; }
 static void uiDrawText(const char* s,int x,int y,int size,Color c){
@@ -104,11 +109,14 @@ static BoundingBox boundsOf(const Object& o){
     return {{o.pos.x-h.x,o.pos.y-h.y,o.pos.z-h.z},{o.pos.x+h.x,o.pos.y+h.y,o.pos.z+h.z}};
 }
 static void drawContactShadow(const Object& o){
-    // Soft-looking contact shadow approximation on the ground plane.
-    // Kept deliberately subtle; this is not a full shadow-map implementation.
-    float radius=0.45f*std::max(o.scale.x,o.scale.z);
-    Color shadow{8,10,14,75};
-    DrawCylinder({o.pos.x,0.012f,o.pos.z},radius,radius*0.72f,0.018f,24,shadow);
+    // Soft multi-layer ground shadow, similar to the earlier editor's soft blob shadow.
+    float rx=std::max(0.18f,0.62f*std::max(o.scale.x,o.scale.z));
+    float rz=rx*0.72f;
+    for(int i=7;i>=0;--i){
+        float t=1.0f+0.12f*i;
+        unsigned char a=(unsigned char)(5+(7-i)*3);
+        DrawCylinder({o.pos.x,0.006f+i*0.0007f,o.pos.z},rx*t,rz*t,0.002f,36,Color{8,10,16,a});
+    }
 }
 static void adjustComponent(float& value,float delta,float lo=-1000.0f,float hi=1000.0f){value=clampf(value+delta,lo,hi);}
 static void saveScene(){
@@ -126,7 +134,7 @@ static void loadScene(){
     f>>n; std::vector<Object> fresh;
     for(size_t i=0;i<n;i++){Object o; int r,g,b; f>>std::quoted(o.name)>>o.type>>o.pos.x>>o.pos.y>>o.pos.z>>o.rot.x>>o.rot.y>>o.rot.z>>o.scale.x>>o.scale.y>>o.scale.z>>r>>g>>b; o.color={(unsigned char)r,(unsigned char)g,(unsigned char)b,255}; fresh.push_back(o);}
     size_t nl=0; f>>nl; std::vector<Light> fl;
-    for(size_t i=0;i<nl;i++){Light l; f>>l.sun>>l.pos.x>>l.pos.y>>l.pos.z>>l.direction.x>>l.direction.y>>l.direction.z>>l.energy; fl.push_back(l);}
+    for(size_t i=0;i<nl;i++){Light l; f>>l.sun>>l.pos.x>>l.pos.y>>l.pos.z>>l.direction.x>>l.direction.y>>l.direction.z>>l.energy; if(l.sun && Vector3Length(l.pos)<0.1f) l.pos=Vector3Scale(Vector3Normalize(l.direction),-3.0f); fl.push_back(l);}
     objects=std::move(fresh); lights=std::move(fl); selected=objects.empty()?-1:0; status="Loaded scene";
 }
 static void duplicateSelected(){
@@ -215,7 +223,7 @@ int main(){
             Ray ray=GetMouseRay(mp,camera); int found=-1; float best=1e9f;
             selectedLight=-1; draggingLight=false;
             for(int li=0;li<int(lights.size());++li){
-                Vector3 center=lights[li].sun?Vector3Scale(Vector3Normalize(lights[li].direction),-3.0f):lights[li].pos;
+                Vector3 center=lights[li].sun?lights[li].pos:lights[li].pos;
                 RayCollision lc=GetRayCollisionSphere(ray,center,0.28f);
                 if(lc.hit&&lc.distance<best){best=lc.distance;selectedLight=li;}
             }
@@ -243,6 +251,10 @@ int main(){
             Vector3 forward=Vector3Normalize(Vector3Subtract(camera.target,camera.position));
             Vector3 move=Vector3Add(Vector3Scale(rightv,d.x*moveSensitivity*distanceCam),Vector3Scale(Vector3CrossProduct(rightv,forward),-d.y*moveSensitivity*distanceCam));
             lights[selectedLight].pos=Vector3Add(lights[selectedLight].pos,move);
+            if(lights[selectedLight].sun){
+                Vector3 away=Vector3Normalize(lights[selectedLight].pos);
+                lights[selectedLight].direction=Vector3Scale(away,-1.0f);
+            }
             lastMouse=mp;
         }
 
@@ -266,7 +278,7 @@ int main(){
         for(int i=-20;i<=20;i++){DrawLine3D({(float)i,0,-20},{(float)i,0,20},Color{57,62,72,255});DrawLine3D({-20,0,(float)i},{20,0,(float)i},Color{57,62,72,255});}
         DrawLine3D({0,0,0},{3,0,0},RED);DrawLine3D({0,0,0},{0,3,0},GREEN);DrawLine3D({0,0,0},{0,0,3},BLUE);
         for(int i=0;i<int(objects.size());i++){drawContactShadow(objects[i]);drawObject(objects[i]);if(i==selected){BoundingBox b=boundsOf(objects[i]);DrawBoundingBox(b,accent);}}
-        for(auto& l:lights){if(l.sun){Vector3 d=Vector3Normalize(l.direction);DrawSphere(Vector3Scale(d,-3),0.14f,l.color);DrawLine3D(Vector3Scale(d,-3),{0,0,0},l.color);}else DrawSphere(l.pos,0.18f,l.color);}
+        for(auto& l:lights){if(l.sun){DrawSphere(l.pos,0.20f,l.color);DrawLine3D(l.pos,{0,0,0},l.color);}else DrawSphere(l.pos,0.18f,l.color);}
         EndMode3D();
         EndScissorMode();
 
@@ -284,12 +296,18 @@ int main(){
         panelBox(right,tr("Properties","Свойства"));
         if(selected>=0){
             Object&o=objects[selected]; uiDrawText(o.name.c_str(),int(right.x+14),int(right.y+48),16,accent);
-            labelValue(int(right.x+14),int(right.y+82),"Position X",o.pos.x);
-            labelValue(int(right.x+14),int(right.y+104),"Position Y",o.pos.y);
-            labelValue(int(right.x+14),int(right.y+126),"Position Z",o.pos.z);
+            labelValue(int(right.x+14),int(right.y+82),tr("Position X (click value)","Позиция X (нажми значение)"),o.pos.x);
+            labelValue(int(right.x+14),int(right.y+104),tr("Position Y (click value)","Позиция Y (нажми значение)"),o.pos.y);
+            labelValue(int(right.x+14),int(right.y+126),tr("Position Z (click value)","Позиция Z (нажми значение)"),o.pos.z);
             labelValue(int(right.x+14),int(right.y+160),"Scale X",o.scale.x);
             labelValue(int(right.x+14),int(right.y+182),"Scale Y",o.scale.y);
             labelValue(int(right.x+14),int(right.y+204),"Scale Z",o.scale.z);
+            if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && selected>=0){
+                for(int a=0;a<3;a++) if(hit({right.x+105,right.y+78+a*22,125,20},mp)){
+                    coordAxis=a; float v=a==0?o.pos.x:(a==1?o.pos.y:o.pos.z);
+                    std::snprintf(coordBuffer,sizeof(coordBuffer),"%.3f",v); coordEdit=true;
+                }
+            }
             const float step=IsKeyDown(KEY_LEFT_SHIFT)?0.1f:0.01f;
             const Rectangle controls[6]={{right.x+180,right.y+78,25,20},{right.x+210,right.y+78,25,20},{right.x+180,right.y+100,25,20},{right.x+210,right.y+100,25,20},{right.x+180,right.y+122,25,20},{right.x+210,right.y+122,25,20}};
             for(int k=0;k<6;k++){button(controls[k],(k%2)==0?"-":"+");}
@@ -341,10 +359,34 @@ int main(){
             if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+14,right.y+516,95,22},mp)){lights.erase(lights.begin()+selectedLight);selectedLight=-1;}
         }
         uiText(tr("Object color","Цвет объекта"),int(right.x+14),int(right.y+545),13,muted);
-        const Color palette[8]={{95,155,235,255},{220,90,90,255},{90,190,120,255},{245,190,65,255},{170,110,220,255},{60,195,195,255},{235,130,185,255},{205,205,215,255}};
-        const char* paletteNames[8]={"Blue","Red","Green","Yellow","Purple","Cyan","Pink","White"};
-        for(int ci=0;ci<8;ci++){float bx=right.x+14+(ci%4)*54;float by=right.y+565+(ci/4)*25;button({bx,by,49,23},paletteNames[ci]);}
-        if(selected>=0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))for(int ci=0;ci<8;ci++){Rectangle cr{right.x+14+(ci%4)*54,right.y+565+(ci/4)*25,49,23};if(hit(cr,mp))objects[selected].color=palette[ci];}
+        button({right.x+14,right.y+565,130,25},tr("Open color palette","Открыть палитру"),colorPickerOpen);
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({right.x+14,right.y+565,130,25},mp)&&selected>=0){
+            Color c=objects[selected].color; Vector3 hsv=ColorToHSV(c); pickedHue=hsv.x; pickedSat=hsv.y; pickedValue=hsv.z; colorPickerOpen=true;
+        }
+        if(colorPickerOpen){
+            Rectangle dlg{float(W/2-170),float(H/2-150),340,300};
+            DrawRectangleRec(dlg,panel); DrawRectangleLinesEx(dlg,2,accent);
+            uiText(tr("Color palette","Палитра цветов"),(int)dlg.x+14,(int)dlg.y+12,18,textC);
+            Rectangle grid{dlg.x+14,dlg.y+48,220,190};
+            for(int yy=0;yy<19;yy++) for(int xx=0;xx<22;xx++){
+                Color cc=ColorFromHSV(xx/21.0f*360.0f,1.0f-yy/18.0f, pickedValue);
+                DrawRectangle((int)grid.x+xx*10,(int)grid.y+yy*10,10,10,cc);
+            }
+            DrawRectangleLinesEx(grid,1,textC);
+            Rectangle valBar{dlg.x+250,dlg.y+48,28,190};
+            for(int yy=0;yy<190;yy++) DrawRectangle((int)valBar.x,(int)valBar.y+yy,28,1,ColorFromHSV(pickedHue,pickedSat,1.0f-yy/189.0f));
+            DrawRectangleLinesEx(valBar,1,textC);
+            button({dlg.x+14,dlg.y+250,90,30},tr("Apply","Применить"));
+            button({dlg.x+112,dlg.y+250,90,30},tr("Cancel","Отмена"));
+            DrawRectangle( dlg.x+215,dlg.y+252,34,26,ColorFromHSV(pickedHue,pickedSat,pickedValue));
+            if(IsMouseButtonDown(MOUSE_BUTTON_LEFT)&&hit(grid,mp)){
+                pickedHue=clampf((mp.x-grid.x)/grid.width,0,1)*360.0f;
+                pickedSat=1.0f-clampf((mp.y-grid.y)/grid.height,0,1);
+            }
+            if(IsMouseButtonDown(MOUSE_BUTTON_LEFT)&&hit(valBar,mp))pickedValue=1.0f-clampf((mp.y-valBar.y)/valBar.height,0,1);
+            if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({dlg.x+14,dlg.y+250,90,30},mp)&&selected>=0){objects[selected].color=ColorFromHSV(pickedHue,pickedSat,pickedValue);colorPickerOpen=false;}
+            if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({dlg.x+112,dlg.y+250,90,30},mp))colorPickerOpen=false;
+        }
         uiText(tr("THEME","ТЕМА"),int(right.x+14),int(right.y+620),16,textC);
         button({right.x+14,right.y+642,65,26},"Blue",themeHue==0);button({right.x+85,right.y+642,65,26},"Green",themeHue==1);button({right.x+156,right.y+642,65,26},"Pink",themeHue==2);
         uiText(tr("ASSET LIBRARY","БИБЛИОТЕКА АССЕТОВ"),int(right.x+14),int(right.y+665),16,textC);
@@ -354,6 +396,21 @@ int main(){
         button({right.x+14,right.y+715,105,24},"Import model");
         
 
+        if(coordEdit){
+            Rectangle dlg{float(W/2-170),float(H/2-75),340,150};
+            DrawRectangleRec(dlg,panel); DrawRectangleLinesEx(dlg,2,accent);
+            uiText(tr("Enter coordinate","Введите координату"),(int)dlg.x+16,(int)dlg.y+16,18,textC);
+            DrawRectangleLinesEx({dlg.x+16,dlg.y+55,dlg.width-32,34},1,accent);
+            uiDrawText(coordBuffer,(int)dlg.x+24,(int)dlg.y+63,18,textC);
+            button({dlg.x+16,dlg.y+105,90,28},tr("Apply","Применить"));
+            button({dlg.x+116,dlg.y+105,90,28},tr("Cancel","Отмена"));
+            int ch=GetCharPressed(); while(ch>0){size_t n=std::strlen(coordBuffer);if(n<60 && ((ch>='0'&&ch<='9')||ch=='-'||ch=='.')){coordBuffer[n]=(char)ch;coordBuffer[n+1]=0;}ch=GetCharPressed();}
+            if(IsKeyPressed(KEY_BACKSPACE)){size_t n=std::strlen(coordBuffer);if(n)coordBuffer[n-1]=0;}
+            if(IsKeyPressed(KEY_ENTER)|| (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({dlg.x+16,dlg.y+105,90,28},mp))){
+                char* e=nullptr;float v=std::strtof(coordBuffer,&e);if(e!=coordBuffer&&selected>=0){if(coordAxis==0)objects[selected].pos.x=v;else if(coordAxis==1)objects[selected].pos.y=v;else objects[selected].pos.z=v;}coordEdit=false;
+            }
+            if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({dlg.x+116,dlg.y+105,90,28},mp))coordEdit=false;
+        }
         if(showSettings){
             Rectangle dlg{float(W/2-210),float(H/2-145),420,290};
             DrawRectangleRec(dlg,panel); DrawRectangleLinesEx(dlg,2,accent);
