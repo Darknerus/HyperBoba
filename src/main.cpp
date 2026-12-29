@@ -85,10 +85,12 @@ uniform mat4 matNormal;
 out vec3 fragPosition;
 out vec2 fragTexCoord;
 out vec3 fragNormal;
+out vec4 fragColor;
 void main(){
  fragPosition=vec3(matModel*vec4(vertexPosition,1.0));
  fragTexCoord=vertexTexCoord;
  fragNormal=normalize(vec3(matNormal*vec4(vertexNormal,1.0)));
+ fragColor=vertexColor;
  gl_Position=mvp*vec4(vertexPosition,1.0);
 }
 )GLSL";
@@ -96,6 +98,7 @@ static const char* SHADOW_FS=R"GLSL(#version 330
 in vec3 fragPosition;
 in vec2 fragTexCoord;
 in vec3 fragNormal;
+in vec4 fragColor;
 uniform sampler2D texture0;
 uniform vec4 colDiffuse;
 out vec4 finalColor;
@@ -112,7 +115,7 @@ void main(){
  vec3 l=normalize(-lightDir);
  float ndotl=max(dot(normal,l),0.0);
  vec3 lit=lightColor.rgb*ndotl;
- finalColor=texelColor*colDiffuse*vec4(lit,1.0);
+ finalColor=texelColor*colDiffuse*fragColor*vec4(lit,1.0);
  vec4 lightSpace=lightVP*vec4(fragPosition,1.0);
  lightSpace.xyz/=lightSpace.w;
  lightSpace.xyz=(lightSpace.xyz+1.0)/2.0;
@@ -127,7 +130,7 @@ void main(){
  }
  shadow/=9.0;
  finalColor.rgb=mix(finalColor.rgb,vec3(0.0),shadow);
- finalColor.rgb += texelColor.rgb*colDiffuse.rgb*ambient.rgb;
+ finalColor.rgb += texelColor.rgb*colDiffuse.rgb*fragColor.rgb*ambient.rgb;
  finalColor=pow(finalColor,vec4(1.0/2.2));
 }
 )GLSL";
@@ -262,7 +265,7 @@ static void labelValue(int x,int y,const char* label,float v){
 }
 int main(){
     SetConfigFlags(FLAG_WINDOW_RESIZABLE|FLAG_MSAA_4X_HINT);
-    InitWindow(1280,800,"Hyper Boba 1.4 alpha");
+    InitWindow(1280,800,"Hyper Boba 1.4.1 alpha");
     SetTargetFPS(60);
     static int glyphs[0x500-0x20];
     for(int i=0;i<(int)(sizeof(glyphs)/sizeof(glyphs[0]));++i) glyphs[i]=0x20+i;
@@ -364,14 +367,14 @@ int main(){
                 if(hit(item,mp)){selected=i; draggingObject=false; break;}
             }
         }
+        renderShadowMap();
         BeginDrawing(); ClearBackground(Color{20,22,28,255});
         DrawRectangle(0,0,W,48,panel);
-        uiText("HYPER BOBA",16,13,20,textC); uiDrawText("1.4 ALPHA",145,17,13,accent);
+        uiText("HYPER BOBA",16,13,20,textC); uiDrawText("1.4.1 HOTFIX",145,17,13,accent);
         button({260,8,74,32},"Cube"); button({340,8,74,32},"Sphere"); button({420,8,84,32},"Cylinder");
         button({512,8,76,32},"Save"); button({594,8,76,32},"Open"); button({676,8,82,32},"Render"); button({764,8,100,32},tr("Settings","Настройки"));
         uiDrawText("Ctrl+D duplicate  |  X/Y/Z axis lock  |  F frame",W-420,17,13,muted);
 
-        renderShadowMap();
         BeginScissorMode((int)view.x,(int)view.y,(int)view.width,(int)view.height);
         BeginMode3D(camera);
         if(shadowsReady && !lights.empty()){
