@@ -57,7 +57,6 @@ static bool russian=true;
 static bool showSettings=false;
 static Font uiFont{};
 static bool customFontLoaded=false;
-static int colorPreset=0;
 static bool showLightControls=true;
 static float moveSensitivity=0.0008f;
 static RenderTexture2D renderTarget{};
@@ -191,7 +190,7 @@ int main(){
         Rectangle left{0,48,205,float(H-76)}, right{float(W-250),48,250,float(H-76)};
         Rectangle view{205,48,float(W-455),float(H-76)};
         Vector2 mp=GetMousePosition();
-        bool inView=hit(view,mp);
+        bool inView=hit(view,mp) && !coordEdit && !colorPickerOpen;
         updateCamera();
 
         if(assetInputFocused){
@@ -382,8 +381,12 @@ int main(){
             if(IsMouseButtonDown(MOUSE_BUTTON_LEFT)&&hit(grid,mp)){
                 pickedHue=clampf((mp.x-grid.x)/grid.width,0,1)*360.0f;
                 pickedSat=1.0f-clampf((mp.y-grid.y)/grid.height,0,1);
+                if(selected>=0 && selected<int(objects.size())) objects[selected].color=ColorFromHSV(pickedHue,pickedSat,pickedValue);
             }
-            if(IsMouseButtonDown(MOUSE_BUTTON_LEFT)&&hit(valBar,mp))pickedValue=1.0f-clampf((mp.y-valBar.y)/valBar.height,0,1);
+            if(IsMouseButtonDown(MOUSE_BUTTON_LEFT)&&hit(valBar,mp)){
+                pickedValue=1.0f-clampf((mp.y-valBar.y)/valBar.height,0,1);
+                if(selected>=0 && selected<int(objects.size())) objects[selected].color=ColorFromHSV(pickedHue,pickedSat,pickedValue);
+            }
             if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({dlg.x+14,dlg.y+250,90,30},mp)&&selected>=0){objects[selected].color=ColorFromHSV(pickedHue,pickedSat,pickedValue);colorPickerOpen=false;}
             if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)&&hit({dlg.x+112,dlg.y+250,90,30},mp))colorPickerOpen=false;
         }
